@@ -1,1 +1,759 @@
 
+# Databricks notebook source
+# MAGIC %md
+# MAGIC **Step 5 - build the star schema in SQL**
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Building the fact table**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Fact table - one row for every loan
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.fact_loans AS
+# MAGIC SELECT
+# MAGIC  loan_id, issue_date, sub_grade, purpose, addr_state, risk_band, risk_score,
+# MAGIC  term_months, application_type, home_ownership, verification_status, emp_length_years,
+# MAGIC  loan_amnt, funded_amnt, int_rate, installment, annual_inc, dti, fico_score,
+# MAGIC  income_band, income_band_order, dti_band, dti_band_order, fico_band, fico_band_order,
+# MAGIC  loan_status, loan_outcome, is_closed, is_default, net_loss, net_return
+# MAGIC FROM workspace.loan_risk.silver_loans_scored;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Building the four dimensions.**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Grade dimension
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.dim_grade AS
+# MAGIC SELECT DISTINCT sub_grade, grade
+# MAGIC FROM workspace.loan_risk.silver_loans_scored
+# MAGIC WHERE sub_grade IS NOT NULL;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- purpose dimension
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.dim_purpose AS
+# MAGIC SELECT DISTINCT
+# MAGIC  purpose,
+# MAGIC  initcap(replace(purpose, '_', ' ')) AS purpose_name --debt_consolidation becomes Debt Consolidation
+# MAGIC FROM workspace.loan_risk.silver_loans_scored
+# MAGIC WHERE purpose IS NOT NULL;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- state dimension, with US Census regions
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.dim_state AS
+# MAGIC SELECT DISTINCT
+# MAGIC  addr_state AS state_code,
+# MAGIC  CASE
+# MAGIC  WHEN addr_state IN ('CT','ME','MA','NH','RI','VT','NJ','NY','PA') THEN
+# MAGIC 'Northeast'
+# MAGIC  WHEN addr_state IN
+# MAGIC ('IL','IN','MI','OH','WI','IA','KS','MN','MO','NE','ND','SD') THEN 'Midwest'
+# MAGIC  WHEN addr_state IN
+# MAGIC ('DE','FL','GA','MD','NC','SC','VA','DC','WV','AL','KY','MS','TN','AR','LA','
+# MAGIC OK','TX') THEN 'South'
+# MAGIC  WHEN addr_state IN
+# MAGIC ('AZ','CO','ID','MT','NV','NM','UT','WY','AK','CA','HI','OR','WA') THEN
+# MAGIC 'West'
+# MAGIC  ELSE 'Other'
+# MAGIC  END AS region
+# MAGIC FROM workspace.loan_risk.silver_loans_scored
+# MAGIC WHERE addr_state IS NOT NULL;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- risk band dimension
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.dim_risk_band AS
+# MAGIC SELECT * FROM VALUES ('Low', 1), ('Medium', 2), ('High', 3) AS t(risk_band, band_order);
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Check the model. In cell 6 the two numbers must be equal on every line, and in
+# MAGIC cell 7 every number must be 0.**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check each dimension has no repeated key (the two numbers must be equal)
+# MAGIC SELECT 'dim_grade' AS table_name, COUNT(*) AS row_count, COUNT(DISTINCT
+# MAGIC sub_grade) AS unique_keys
+# MAGIC FROM workspace.loan_risk.dim_grade
+# MAGIC UNION ALL
+# MAGIC SELECT 'dim_purpose', COUNT(*), COUNT(DISTINCT purpose) FROM
+# MAGIC workspace.loan_risk.dim_purpose
+# MAGIC UNION ALL
+# MAGIC SELECT 'dim_state', COUNT(*), COUNT(DISTINCT state_code) FROM
+# MAGIC workspace.loan_risk.dim_state
+# MAGIC UNION ALL
+# MAGIC SELECT 'dim_risk_band', COUNT(*), COUNT(DISTINCT risk_band) FROM
+# MAGIC workspace.loan_risk.dim_risk_band;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check every loan finds a match in every dimension (all should be 0)
+# MAGIC SELECT
+# MAGIC  SUM(CASE WHEN g.sub_grade IS NULL THEN 1 ELSE 0 END) AS no_grade,
+# MAGIC  SUM(CASE WHEN p.purpose IS NULL THEN 1 ELSE 0 END) AS no_purpose,
+# MAGIC  SUM(CASE WHEN s.state_code IS NULL THEN 1 ELSE 0 END) AS no_state,
+# MAGIC  SUM(CASE WHEN r.risk_band IS NULL THEN 1 ELSE 0 END) AS no_risk_band
+# MAGIC FROM workspace.loan_risk.fact_loans AS f
+# MAGIC LEFT JOIN workspace.loan_risk.dim_grade AS g ON f.sub_grade = g.sub_grade
+# MAGIC LEFT JOIN workspace.loan_risk.dim_purpose AS p ON f.purpose = p.purpose
+# MAGIC LEFT JOIN workspace.loan_risk.dim_state AS s ON f.addr_state = s.state_code
+# MAGIC LEFT JOIN workspace.loan_risk.dim_risk_band AS r ON f.risk_band = r.risk_band;
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Here cells 8 and 9 give the numbers that Power BI must match in Step 9. So better to keep a screenshot of
+# MAGIC both results.**
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- better to keep this result - Power BI must show the same numbers by grade
+# MAGIC SELECT
+# MAGIC  g.grade,
+# MAGIC  COUNT(*) AS total_loans,
+# MAGIC  CAST(SUM(f.funded_amnt) AS BIGINT) AS funded_amount,
+# MAGIC  SUM(f.is_closed) AS closed_loans,
+# MAGIC  SUM(f.is_default) AS defaulted_loans,
+# MAGIC  ROUND(SUM(f.is_default) * 100.0 / SUM(f.is_closed), 2) AS default_rate_pct,
+# MAGIC  CAST(SUM(f.net_loss) AS BIGINT) AS net_loss
+# MAGIC FROM workspace.loan_risk.fact_loans AS f
+# MAGIC JOIN workspace.loan_risk.dim_grade AS g ON f.sub_grade = g.sub_grade
+# MAGIC GROUP BY g.grade
+# MAGIC ORDER BY g.grade;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- a second check for Power BI - i.e. loans given in 2015 only
+# MAGIC SELECT
+# MAGIC  COUNT(*) AS total_loans,
+# MAGIC  SUM(is_default) AS defaulted_loans,
+# MAGIC  ROUND(SUM(is_default) * 100.0 / SUM(is_closed), 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.fact_loans
+# MAGIC WHERE year(issue_date) = 2015;
+# Databricks notebook source
+# MAGIC %md
+# MAGIC **Step 1 - Load the raw data in Python**
+
+# COMMAND ----------
+
+# create a schema (a folder for our tables) and a volume (a folder for files)
+spark.sql("CREATE SCHEMA IF NOT EXISTS workspace.loan_risk")
+spark.sql("CREATE VOLUME IF NOT EXISTS workspace.loan_risk.raw")
+
+
+# COMMAND ----------
+
+# read the CSV file
+file_path = "/Volumes/workspace/loan_risk/raw/accepted_2007_to_2018Q4.csv"
+raw = (spark.read
+ .option("header", True) # the first line holds the column names
+ .option("multiLine", True) # some text values contain line breaks
+ .option("escape", '"') # some text values contain quote marks
+ .csv(file_path))
+print("Columns in the file:", len(raw.columns))
+
+# COMMAND ----------
+
+# keep only the columns we need
+columns_needed = [
+ # about the loan
+ "id", "issue_d", "loan_amnt", "funded_amnt", "term", "int_rate",
+"installment",
+ "grade", "sub_grade", "purpose", "application_type",
+ # about the borrower
+ "emp_length", "home_ownership", "annual_inc", "verification_status",
+"addr_state",
+ "dti", "delinq_2yrs", "fico_range_low", "fico_range_high",
+"inq_last_6mths", "revol_util",
+ # what happened after the money was lent
+ "loan_status", "total_pymnt", "total_rec_prncp", "total_rec_int",
+"total_rec_late_fee",
+ "recoveries", "collection_recovery_fee",
+]
+bronze = raw.select(columns_needed)
+print("Columns kept:", len(bronze.columns))
+
+# COMMAND ----------
+
+# save it as a table. "Bronze" means raw data, exactly as it arrived
+(bronze.write
+ .mode("overwrite")
+ .option("overwriteSchema", True)
+ .saveAsTable("workspace.loan_risk.bronze_loans"))
+saved = spark.table("workspace.loan_risk.bronze_loans")
+print("Rows saved:", saved.count())
+display(saved.limit(10))
+# Databricks notebook source
+# MAGIC %md
+# MAGIC **Step 2 - Check and clean the data in SQL**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- how many rows are real loans?
+# MAGIC -- try_cast gives an empty value (not an error) when the text is not a number
+# MAGIC SELECT
+# MAGIC  COUNT(*) AS all_rows,
+# MAGIC  COUNT(try_cast(loan_amnt AS DOUBLE)) AS real_loans,
+# MAGIC  COUNT(*) - COUNT(try_cast(loan_amnt AS DOUBLE)) AS junk_rows
+# MAGIC FROM workspace.loan_risk.bronze_loans;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- which loan statuses exist?
+# MAGIC SELECT loan_status, COUNT(*) AS loans
+# MAGIC FROM workspace.loan_risk.bronze_loans
+# MAGIC GROUP BY loan_status
+# MAGIC ORDER BY loans DESC;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- is any loan repeated? (a good result is no rows)
+# MAGIC SELECT id, COUNT(*) AS times_seen
+# MAGIC FROM workspace.loan_risk.bronze_loans
+# MAGIC WHERE try_cast(loan_amnt AS DOUBLE) IS NOT NULL
+# MAGIC GROUP BY id
+# MAGIC HAVING COUNT(*) > 1;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- see how the values are written before cleaning them
+# MAGIC SELECT issue_d, term, int_rate, emp_length, revol_util, delinq_2yrs, dti
+# MAGIC FROM workspace.loan_risk.bronze_loans
+# MAGIC LIMIT 20;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- build the clean table ("silver")
+# MAGIC -- it does the cleaning in three steps: fix the data types, label each loan, then add the money columns and bands.
+# MAGIC
+# MAGIC CREATE OR REPLACE TABLE workspace.loan_risk.silver_loans AS
+# MAGIC WITH typed AS (
+# MAGIC  -- Step 1: give every column the right data type
+# MAGIC  SELECT
+# MAGIC  id AS loan_id,
+# MAGIC  to_date(issue_d, 'MMM-yyyy') AS issue_date, -- Dec-2015 becomes 2015-12-01 
+# MAGIC
+# MAGIC try_cast(loan_amnt AS DOUBLE) AS loan_amnt,
+# MAGIC  try_cast(funded_amnt AS DOUBLE) AS funded_amnt,
+# MAGIC  try_cast(regexp_extract(term, '[0-9]+', 0) AS INT) AS term_months,
+# MAGIC -- " 36 months" becomes 36
+# MAGIC  try_cast(replace(int_rate, '%', '') AS DOUBLE) / 100 AS int_rate, -- 13.99 becomes 0.1399
+# MAGIC  try_cast(installment AS DOUBLE) AS installment,
+# MAGIC  grade,
+# MAGIC  sub_grade,
+# MAGIC  purpose,
+# MAGIC  application_type,
+# MAGIC  CASE
+# MAGIC  WHEN emp_length = '< 1 year' THEN 0
+# MAGIC  WHEN emp_length = '10+ years' THEN 10
+# MAGIC  ELSE try_cast(regexp_extract(emp_length, '[0-9]+', 0) AS INT)
+# MAGIC  END AS
+# MAGIC emp_length_years,
+# MAGIC  CASE WHEN home_ownership IN ('ANY', 'NONE') THEN 'OTHER'
+# MAGIC  ELSE home_ownership END AS
+# MAGIC home_ownership,
+# MAGIC  try_cast(annual_inc AS DOUBLE) AS annual_inc,
+# MAGIC  verification_status,
+# MAGIC  addr_state,
+# MAGIC  CASE WHEN try_cast(dti AS DOUBLE) BETWEEN 0 AND 100 -- values outside 0 to 100 are treated as missing
+# MAGIC  THEN try_cast(dti AS DOUBLE) END AS dti,
+# MAGIC  try_cast(try_cast(delinq_2yrs AS DOUBLE) AS INT) AS delinq_2yrs, -- "1.0" becomes 1
+# MAGIC  (try_cast(fico_range_low AS DOUBLE) + try_cast(fico_range_high AS
+# MAGIC DOUBLE)) / 2 AS fico_score,
+# MAGIC  try_cast(try_cast(inq_last_6mths AS DOUBLE) AS INT) AS
+# MAGIC inq_last_6mths,
+# MAGIC  try_cast(replace(revol_util, '%', '') AS DOUBLE) / 100 AS revol_util,
+# MAGIC  loan_status,
+# MAGIC  try_cast(total_pymnt AS DOUBLE) AS total_pymnt,
+# MAGIC  try_cast(total_rec_prncp AS DOUBLE) AS
+# MAGIC total_rec_prncp,
+# MAGIC  try_cast(total_rec_int AS DOUBLE) AS total_rec_int,
+# MAGIC  try_cast(total_rec_late_fee AS DOUBLE) AS
+# MAGIC total_rec_late_fee,
+# MAGIC  try_cast(recoveries AS DOUBLE) AS recoveries,
+# MAGIC  try_cast(collection_recovery_fee AS DOUBLE) AS
+# MAGIC collection_recovery_fee 
+# MAGIC FROM workspace.loan_risk.bronze_loans
+# MAGIC  WHERE try_cast(loan_amnt AS DOUBLE) IS NOT NULL -- leave out the junk rows
+# MAGIC ),
+# MAGIC labelled AS (
+# MAGIC  -- Step 2: mark every loan as Good, Bad or still Open
+# MAGIC  SELECT *,
+# MAGIC  CASE
+# MAGIC   WHEN loan_status LIKE '%Fully Paid' THEN 'Good'
+# MAGIC   WHEN loan_status LIKE '%Charged Off' OR loan_status = 'Default' THEN 'Bad'
+# MAGIC   ELSE 'Open'
+# MAGIC END AS loan_outcome
+# MAGIC  FROM typed
+# MAGIC )
+# MAGIC
+# MAGIC -- Step 3: add the flags, the money columns and the bands
+# MAGIC SELECT *,
+# MAGIC  CASE WHEN loan_outcome IN ('Good', 'Bad') THEN 1 ELSE 0 END AS is_closed,
+# MAGIC  CASE WHEN loan_outcome = 'Bad' THEN 1 ELSE 0 END AS is_default,
+# MAGIC  -- money lost = amount lent - principal paid back - money recovered + cost of recovering it
+# MAGIC  CASE WHEN loan_outcome = 'Bad'
+# MAGIC  THEN greatest(funded_amnt - total_rec_prncp - recoveries +
+# MAGIC collection_recovery_fee, 0)
+# MAGIC  ELSE 0 END AS net_loss,
+# MAGIC  -- gain or loss on a finished loan = everything paid back - recovery cost - amount lent
+# MAGIC  CASE WHEN loan_outcome IN ('Good', 'Bad')
+# MAGIC  THEN total_pymnt - collection_recovery_fee - funded_amnt END AS
+# MAGIC net_return,
+# MAGIC  -- bands group similar borrowers; the _order columns keep the bands in order in charts
+# MAGIC  CASE WHEN annual_inc IS NULL THEN 'Unknown'
+# MAGIC  WHEN annual_inc < 40000 THEN 'Under 40K'
+# MAGIC  WHEN annual_inc < 70000 THEN '40K to 70K'
+# MAGIC  WHEN annual_inc < 100000 THEN '70K to 100K'
+# MAGIC  ELSE '100K and above' END AS income_band,
+# MAGIC  CASE WHEN annual_inc IS NULL THEN 5
+# MAGIC  WHEN annual_inc < 40000 THEN 1
+# MAGIC  WHEN annual_inc < 70000 THEN 2
+# MAGIC  WHEN annual_inc < 100000 THEN 3
+# MAGIC  ELSE 4 END AS
+# MAGIC income_band_order,
+# MAGIC  CASE WHEN dti IS NULL THEN 'Unknown'
+# MAGIC  WHEN dti < 10 THEN 'Under 10'
+# MAGIC  WHEN dti < 20 THEN '10 to 20'
+# MAGIC  WHEN dti < 30 THEN '20 to 30'
+# MAGIC  ELSE '30 and above' END AS dti_band,
+# MAGIC  CASE WHEN dti IS NULL THEN 5
+# MAGIC  WHEN dti < 10 THEN 1
+# MAGIC  WHEN dti < 20 THEN 2
+# MAGIC  WHEN dti < 30 THEN 3
+# MAGIC  ELSE 4 END AS
+# MAGIC dti_band_order,
+# MAGIC  CASE WHEN fico_score IS NULL THEN 'Unknown'
+# MAGIC  WHEN fico_score < 680 THEN 'Below 680'
+# MAGIC  WHEN fico_score < 720 THEN '680 to 719'
+# MAGIC  WHEN fico_score < 760 THEN '720 to 759'
+# MAGIC  ELSE '760 and above' END AS fico_band,
+# MAGIC  CASE WHEN fico_score IS NULL THEN 5
+# MAGIC  WHEN fico_score < 680 THEN 1
+# MAGIC  WHEN fico_score < 720 THEN 2
+# MAGIC  WHEN fico_score < 760 THEN 3
+# MAGIC  ELSE 4 END AS
+# MAGIC fico_band_order
+# MAGIC FROM labelled;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check there is one clean row for every real loan (compare with cell 1)
+# MAGIC SELECT COUNT(*) AS silver_rows
+# MAGIC FROM workspace.loan_risk.silver_loans;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check every status got the right result
+# MAGIC SELECT loan_status, loan_outcome, COUNT(*) AS loans
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC GROUP BY loan_status, loan_outcome
+# MAGIC ORDER BY loans DESC;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check how many values are missing
+# MAGIC SELECT
+# MAGIC  COUNT(*) - COUNT(issue_date) AS missing_issue_date,
+# MAGIC  COUNT(*) - COUNT(term_months) AS missing_term,
+# MAGIC  COUNT(*) - COUNT(int_rate) AS missing_int_rate,
+# MAGIC  COUNT(*) - COUNT(annual_inc) AS missing_income,
+# MAGIC  COUNT(*) - COUNT(dti) AS missing_dti,
+# MAGIC  COUNT(*) - COUNT(fico_score) AS missing_fico,
+# MAGIC  COUNT(*) - COUNT(emp_length_years) AS missing_emp_length
+# MAGIC FROM workspace.loan_risk.silver_loans;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- check total_pymnt = principal + interest + late fees + recoveries
+# MAGIC SELECT
+# MAGIC  COUNT(*) AS loans_checked,
+# MAGIC  SUM(CASE WHEN abs(total_pymnt - (total_rec_prncp + total_rec_int +
+# MAGIC total_rec_late_fee + recoveries)) > 1
+# MAGIC  THEN 1 ELSE 0 END) AS loans_that_do_not_match
+# MAGIC FROM workspace.loan_risk.silver_loans;
+# MAGIC
+# Databricks notebook source
+# MAGIC %md
+# MAGIC **Step 3 - Analysis in SQL**
+# MAGIC  - Here each cell answers one business question from the BRD
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **how big is the loan book?**
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- how big is the loan book?
+# MAGIC -- i.e. the whole loan book in one row
+# MAGIC -- CAST(... AS BIGINT) shows big money totals as plain whole numbers
+# MAGIC SELECT
+# MAGIC  COUNT(*) AS total_loans,
+# MAGIC  CAST(SUM(funded_amnt) AS BIGINT) AS funded_amount,
+# MAGIC  ROUND(AVG(loan_amnt)) AS avg_loan_amount,
+# MAGIC  ROUND(AVG(int_rate) * 100, 2) AS avg_interest_pct,
+# MAGIC  SUM(is_closed) AS closed_loans,
+# MAGIC  ROUND(SUM(is_default) * 100.0 / SUM(is_closed), 2) AS default_rate_pct,
+# MAGIC  CAST(SUM(net_loss) AS BIGINT) AS net_loss
+# MAGIC FROM workspace.loan_risk.silver_loans;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Does the interest rate make up for the risk? A net_return_pct below 0 means that
+# MAGIC grade lost money on its finished loans.**
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by grade - does the interest rate make up for the risk?
+# MAGIC -- is_default is 0 or 1, so its average is the share of loans that defaulted
+# MAGIC SELECT
+# MAGIC  grade,
+# MAGIC  COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(int_rate) * 100, 2) AS avg_interest_pct,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct,
+# MAGIC  ROUND(SUM(net_loss) * 100 / SUM(funded_amnt), 2) AS loss_rate_pct,
+# MAGIC  ROUND(SUM(net_return) * 100 / SUM(funded_amnt), 2) AS net_return_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY grade
+# MAGIC ORDER BY grade;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cells 3 and 4: are longer loans riskier, and which purposes are riskiest?**
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by loan term (36 or 60 months)
+# MAGIC SELECT
+# MAGIC  term_months,
+# MAGIC  COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(int_rate) * 100, 2) AS avg_interest_pct,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct,
+# MAGIC  ROUND(SUM(net_loss) * 100 / SUM(funded_amnt), 2) AS loss_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY term_months
+# MAGIC ORDER BY term_months;
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by purpose of the loan
+# MAGIC SELECT
+# MAGIC  purpose,
+# MAGIC  COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct,
+# MAGIC  CAST(SUM(net_loss) AS BIGINT) AS net_loss
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY purpose
+# MAGIC HAVING COUNT(*) >= 1000 -- very small groups give misleading rates
+# MAGIC ORDER BY default_rate_pct DESC;
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cells 5 to 8: how do income, debt, credit score and state change the risk?**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by income band
+# MAGIC SELECT income_band, COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY income_band, income_band_order
+# MAGIC ORDER BY income_band_order;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by debt-to-income band
+# MAGIC SELECT dti_band, COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY dti_band, dti_band_order
+# MAGIC ORDER BY dti_band_order;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by credit score (FICO) band
+# MAGIC SELECT fico_band, COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY fico_band, fico_band_order
+# MAGIC ORDER BY fico_band_order;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- 10 states with the highest default rate
+# MAGIC SELECT addr_state, COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC WHERE is_closed = 1
+# MAGIC GROUP BY addr_state
+# MAGIC HAVING COUNT(*) >= 1000
+# MAGIC ORDER BY default_rate_pct DESC
+# MAGIC LIMIT 10;
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cell 9: how did each year’s loans perform? Recent loans have not had time to finish, so
+# MAGIC compare years only where closed_pct is high.**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- by year the loan was given (read default rate together with closed_pct)
+# MAGIC -- here NULLIF stops a "divide by zero" error when a year has no closed loans
+# MAGIC SELECT
+# MAGIC  year(issue_date) AS issue_year,
+# MAGIC  term_months,
+# MAGIC  COUNT(*) AS loans_given,
+# MAGIC  ROUND(AVG(is_closed) * 100, 1) AS closed_pct,
+# MAGIC  ROUND(SUM(is_default) * 100.0 / NULLIF(SUM(is_closed), 0), 2) AS default_rate_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC GROUP BY year(issue_date), term_months
+# MAGIC ORDER BY issue_year, term_months;
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Each grade's share of all money lost**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- each grade's share of all money lost (window function)
+# MAGIC SELECT
+# MAGIC  grade,
+# MAGIC  CAST(SUM(net_loss) AS BIGINT) AS net_loss,
+# MAGIC  ROUND(SUM(net_loss) * 100 / SUM(SUM(net_loss)) OVER (), 1) AS share_of_total_loss_pct
+# MAGIC FROM workspace.loan_risk.silver_loans
+# MAGIC GROUP BY grade
+# MAGIC ORDER BY grade;
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **3 riskiest purposes inside each grade**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- the 3 riskiest purposes inside each grade (CTE + RANK)
+# MAGIC WITH purpose_by_grade AS (
+# MAGIC  SELECT grade, purpose, COUNT(*) AS closed_loans,
+# MAGIC  ROUND(AVG(is_default) * 100, 2) AS default_rate_pct
+# MAGIC  FROM workspace.loan_risk.silver_loans
+# MAGIC  WHERE is_closed = 1
+# MAGIC  GROUP BY grade, purpose
+# MAGIC  HAVING COUNT(*) >= 500
+# MAGIC ),
+# MAGIC ranked AS (
+# MAGIC  SELECT *,
+# MAGIC  RANK() OVER (PARTITION BY grade ORDER BY default_rate_pct DESC) AS risk_rank
+# MAGIC  FROM purpose_by_grade
+# MAGIC )
+# MAGIC SELECT grade, risk_rank, purpose, closed_loans, default_rate_pct
+# MAGIC FROM ranked
+# MAGIC WHERE risk_rank <= 3
+# MAGIC ORDER BY grade, risk_rank;
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Lending by year with a running total and growth**
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- lending by year, with a running total and growth (window functions)
+# MAGIC WITH yearly AS (
+# MAGIC  SELECT year(issue_date) AS issue_year, SUM(funded_amnt) AS funded
+# MAGIC  FROM workspace.loan_risk.silver_loans
+# MAGIC  GROUP BY year(issue_date)
+# MAGIC )
+# MAGIC SELECT
+# MAGIC  issue_year,
+# MAGIC  CAST(funded AS BIGINT) AS funded_amount,
+# MAGIC  CAST(SUM(funded) OVER (ORDER BY issue_year) AS BIGINT) AS running_total,
+# MAGIC  ROUND((funded - LAG(funded) OVER (ORDER BY issue_year)) * 100
+# MAGIC  / LAG(funded) OVER (ORDER BY issue_year), 1) AS growth_pct
+# MAGIC FROM yearly
+# MAGIC ORDER BY issue_year;
+# Databricks notebook source
+# MAGIC %md
+# MAGIC **Step 4 - explore and build risk bands in Python**
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cells 1 to 3 load the table and check the numbers and blanks.**
+
+# COMMAND ----------
+
+# load the clean table
+from pyspark.sql import functions as F
+import matplotlib.pyplot as plt
+loans = spark.table("workspace.loan_risk.silver_loans")
+closed = loans.filter(F.col("is_closed") == 1) # only finished loans show who defaulted
+print("All loans:", loans.count())
+print("Closed loans:", closed.count())
+
+
+# COMMAND ----------
+
+# quick summary of the main number columns
+display(loans.select("loan_amnt", "int_rate", "annual_inc", "dti", "fico_score")
+ .summary("count", "mean", "min", "50%", "max"))
+
+
+# COMMAND ----------
+
+# how many blanks does each column have?
+blanks = loans.select([F.sum(F.col(c).isNull().cast("int")).alias(c) for c in
+loans.columns])
+display(blanks)
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cells 4 and 5 draw simple charts.**
+
+# COMMAND ----------
+
+# a small helper, so we don't repeat the same chart code
+def default_rate_chart(column, title):
+ data = (closed.groupBy(column)
+ .agg((F.avg("is_default") * 100).alias("default_rate"))
+ .orderBy(column)
+ .toPandas()) # only a few rows, so it is safe to bring into Python
+ plt.figure(figsize=(8, 4))
+ plt.bar(data[column].astype(str), data["default_rate"])
+ plt.title(title)
+ plt.ylabel("Default rate %")
+ plt.show()
+default_rate_chart("grade", "Default rate by grade")
+default_rate_chart("term_months", "Default rate by loan term (months)")
+
+# COMMAND ----------
+
+# how big are most loans?
+amounts = loans.select("loan_amnt").sample(0.05, seed=42).toPandas() # 5% is enough to see the shape
+plt.figure(figsize=(8, 4))
+plt.hist(amounts["loan_amnt"], bins=30)
+plt.title("Loan amounts")
+plt.xlabel("Loan amount")
+plt.ylabel("Number of loans (5% sample)")
+plt.show()
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cell 6 gives each loan one point for each warning sign known before lending. 0 or 1 points is
+# MAGIC Low, 2 is Medium and 3 or more is High.**
+
+# COMMAND ----------
+
+# risk score - one point for each warning sign we know BEFORE lending
+loan_to_income = F.when(F.col("annual_inc") > 0, F.col("loan_amnt") / F.col("annual_inc"))
+scored = loans.withColumn(
+ "risk_score",
+ F.when(F.col("fico_score") < 690, 1).otherwise(0) # weaker credit score
+ + F.when(F.col("dti") > 20, 1).otherwise(0) # already carries more debt
+ + F.when(F.col("term_months") == 60, 1).otherwise(0) # longer loan
+ + F.when(loan_to_income > 0.25, 1).otherwise(0) # large loan for the income
+ + F.when(F.col("inq_last_6mths") >= 2, 1).otherwise(0) # asked for credit often lately
+)
+scored = scored.withColumn(
+ "risk_band",
+ F.when(F.col("risk_score") >= 3, "High")
+ .when(F.col("risk_score") == 2, "Medium")
+ .otherwise("Low")
+)
+(scored.write
+ .mode("overwrite")
+ .option("overwriteSchema", True)
+ .saveAsTable("workspace.loan_risk.silver_loans_scored"))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Cell 7: test the bands. Default rate should rise from Low to Medium to High**
+
+# COMMAND ----------
+
+# test the bands. Default rate should rise from Low to Medium to High 
+
+scored_closed = (spark.table("workspace.loan_risk.silver_loans_scored")
+ .filter(F.col("is_closed") == 1))
+display(scored_closed.groupBy("risk_band")
+ .agg(F.count("*").alias("closed_loans"),
+ F.round(F.avg("is_default") * 100, 2).alias("default_rate_pct"))
+ .orderBy("default_rate_pct"))
+
+
+# COMMAND ----------
+
+# does the risk band add anything on top of the grade?
+display(scored_closed.groupBy("grade")
+ .pivot("risk_band", ["Low", "Medium", "High"])
+ .agg(F.round(F.avg("is_default") * 100, 2))
+ .orderBy("grade"))
